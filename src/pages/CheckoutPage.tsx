@@ -3,15 +3,23 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
+  CreditCard,
   ExternalLink,
   MessageCircle,
   ShieldCheck,
   Tag,
+  Truck,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { createOrderRecord } from '../lib/storeService';
+import {
+  getGuestSessionHeaders,
+  getSavedCouponCode,
+  saveActiveCouponCode,
+} from '../lib/guestSpinSession';
 import { formatINR, validateIndianMobile, validateIndianPinCode } from '../lib/validation';
 import { buildWhatsAppDeepLink, buildWhatsAppOrderMessage } from '../lib/whatsapp';
 import { Order, OrderItem, PaymentMethod } from '../types';
@@ -57,6 +65,16 @@ const INDIAN_STATES = [
 
 interface ConfirmedCheckoutState {
   orderNumber: string;
+  paymentMethod: PaymentMethod;
+  paymentVerificationRef?: string;
+  paymentVerified: boolean;
+  paymentTransactionRef?: string;
+  subtotal: number;
+  discountAmount: number;
+  couponCode?: string;
+  deliveryFee: number;
+  total: number;
+  hasPendingPricing: boolean;
   whatsappUrl: string;
   messagePreview: string;
   savedToDatabase: boolean;
@@ -95,16 +113,22 @@ export const CheckoutPage: React.FC = () => {
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('prepaid');
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  const [couponInput, setCouponInput] = useState(appliedCoupon?.code || '');
+  const [couponInput, setCouponInput] = useState(
+    () => appliedCoupon?.code || getSavedCouponCode() || ''
+  );
   const [couponError, setCouponError] = useState('');
+  const [couponSuccess, setCouponSuccess] = useState('');
   const [validatingCoupon, setValidatingCoupon] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [confirmed, setConfirmed] = useState<ConfirmedCheckoutState | null>(null);
   const [copied, setCopied] = useState(false);
+  const [upiRefInput, setUpiRefInput] = useState('');
+  const [verifyingPayment, setVerifyingPayment] = useState(false);
+  const [paymentVerifyError, setPaymentVerifyError] = useState('');
 
   useEffect(() => {
-    document.title = 'WhatsApp Checkout | DIVINE ORGANICS';
+    document.title = 'Checkout | DIVINE ORGANICS';
     window.scrollTo({ top: 0 });
   }, []);
 
@@ -133,51 +157,119 @@ export const CheckoutPage: React.FC = () => {
     [resolvedCheckoutItems]
   );
 
-  const discountAmount = useMemo(() => {
-    if (!appliedCoupon || subtotal <= 0) return 0;
-    if (appliedCoupon.minOrderAmount > 0 && subtotal < appliedCoupon.minOrderAmount) return 0;
-    return Math.round((subtotal * appliedCoupon.discountPercent) / 100);
-  }, [appliedCoupon, subtotal]);
-
-  const codFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
-  const total = Math.max(0, subtotal - discountAmount) + codFee;
-
-  const handleApplyCoupon = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setCouponError('');
-    const code = couponInput.trim().toUpperCase();
-    if (!code) return;
+  // Server-backed coupon validation helper (never trusts browser-calculated discount)
+  const validateCouponWithServer = async (codeToCheck: string, currentSubtotal: number, silent = false) => {
+    const cleanCode = codeToCheck.trim().toUpperCase();
+    if (!cleanCode) return false;
     setValidatingCoupon(true);
+    if (!silent) {
+      setCouponError('');
+      setCouponSuccess('');
+    }
     try {
       const res = await fetch('/api/coupons/validate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, subtotal }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...getGuestSessionHeaders(),
+        },
+        body: JSON.stringify({ code: cleanCode, subtotal: currentSubtotal }),
       });
       const json = (await res.json()) as {
         valid?: boolean;
+        couponId?: string;
         code?: string;
+        label?: string;
         discountPercent?: number;
+        discountAmount?: number;
         minOrderAmount?: number;
         expiresAt?: string;
         error?: string;
       };
       if (!res.ok || !json.valid || !json.code) {
-        setCouponError(json.error || 'Invalid coupon code.');
-        return;
+        if (silent) {
+          setAppliedCoupon(null);
+        }
+        setCouponSuccess('');
+        setCouponError(json.error || 'Invalid or expired coupon code.');
+        return false;
       }
+      const verifiedDiscount =
+        typeof json.discountAmount === 'number'
+          ? json.discountAmount
+          : currentSubtotal > 0
+            ? Math.round((currentSubtotal * (json.discountPercent || 0)) / 100)
+            : 0;
       setAppliedCoupon({
+        couponId: json.couponId,
         code: json.code,
+        label: json.label,
         discountPercent: json.discountPercent || 0,
         minOrderAmount: json.minOrderAmount || 0,
         expiresAt: json.expiresAt,
+        verifiedDiscountAmount: verifiedDiscount,
       });
-      showToast(`Coupon ${json.code} applied`);
+      setCouponInput(json.code);
+      setCouponError('');
+      setCouponSuccess(
+        verifiedDiscount > 0
+          ? `Coupon ${json.code} applied! You save ${formatINR(verifiedDiscount)} (${json.discountPercent}% off product subtotal).`
+          : `Coupon ${json.code} verified (${json.discountPercent}% off product subtotal).`
+      );
+      if (!silent) {
+        showToast(`Coupon ${json.code} applied`);
+      }
+      return true;
     } catch {
-      setCouponError('Unable to validate coupon right now.');
+      if (!silent) {
+        setCouponError('Unable to validate coupon right now. Please try again.');
+      }
+      return false;
     } finally {
       setValidatingCoupon(false);
     }
+  };
+
+  // Re-verify any active/saved coupon on checkout mount or subtotal change
+  useEffect(() => {
+    const activeCode = appliedCoupon?.code || getSavedCouponCode();
+    if (!activeCode || resolvedCheckoutItems.length === 0) return;
+    void validateCouponWithServer(activeCode, subtotal, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subtotal, resolvedCheckoutItems.length]);
+
+  // Discount deducts STRICTLY from actual product subtotal only (never delivery fee)
+  const discountAmount = useMemo(() => {
+    if (!appliedCoupon || subtotal <= 0) return 0;
+    if (appliedCoupon.minOrderAmount > 0 && subtotal < appliedCoupon.minOrderAmount) return 0;
+    if (typeof appliedCoupon.verifiedDiscountAmount === 'number') {
+      return Math.min(subtotal, Math.max(0, appliedCoupon.verifiedDiscountAmount));
+    }
+    return Math.min(subtotal, Math.round((subtotal * appliedCoupon.discountPercent) / 100));
+  }, [appliedCoupon, subtotal]);
+
+  // Delivery fee is NEVER discounted or modified by coupon
+  const codFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
+  const total = Math.max(0, subtotal - discountAmount) + codFee;
+
+  const handleApplyCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = couponInput.trim().toUpperCase();
+    if (!code) {
+      setCouponError('Please enter a coupon code.');
+      setCouponSuccess('');
+      return;
+    }
+    await validateCouponWithServer(code, subtotal, false);
+  };
+
+  const handleRemoveCoupon = () => {
+    setAppliedCoupon(null);
+    saveActiveCouponCode(null);
+    setCouponInput('');
+    setCouponError('');
+    setCouponSuccess('');
+    showToast('Coupon removed');
   };
 
   const validateForm = (): boolean => {
@@ -200,16 +292,30 @@ export const CheckoutPage: React.FC = () => {
 
     setSubmitting(true);
     setPriceChangeNotice('');
+    setCouponError('');
 
-    // Server-Side Live Price & COD Fee Validation: never rely blindly on frontend totals
+    // Atomic Server-Side Verification of live product prices, coupon validity, guest session
+    // ownership, subtotal-only discount, untouched delivery fee, and single-use redemption.
     let activeItems = resolvedCheckoutItems;
-    let verifiedCodFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
+    let finalSubtotal = subtotal;
+    let finalPending = hasPendingPricing;
+    let finalDiscount = 0;
+    let verifiedDeliveryFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
+    let finalTotal = Math.max(0, finalSubtotal) + verifiedDeliveryFee;
+    let verifiedCouponCode: string | undefined;
+    let orderNumber = `DO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    let paymentVerificationRef: string | undefined;
+
     try {
-      const valRes = await fetch('/api/checkout/validate-prices', {
+      const confirmRes = await fetch('/api/checkout/confirm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getGuestSessionHeaders(),
+        },
         body: JSON.stringify({
           paymentMethod,
+          couponCode: appliedCoupon?.code || undefined,
           items: resolvedCheckoutItems.map((item) => ({
             productId: item.productId,
             sku: item.sku,
@@ -221,35 +327,33 @@ export const CheckoutPage: React.FC = () => {
         }),
       });
 
-      if (valRes.ok) {
-        const valJson = (await valRes.json()) as {
-          valid?: boolean;
-          priceChanged?: boolean;
-          codFee?: number;
-          items?: Array<{
-            productId: string;
-            variantId: string;
-            verifiedPrice: number | null;
-            priceChanged: boolean;
-            available: boolean;
-          }>;
-        };
+      const confirmJson = (await confirmRes.json()) as {
+        confirmed?: boolean;
+        priceChanged?: boolean;
+        couponError?: string;
+        error?: string;
+        orderNumber?: string;
+        paymentVerificationRef?: string;
+        subtotal?: number;
+        discountAmount?: number;
+        couponCode?: string;
+        deliveryFee?: number;
+        codFee?: number;
+        total?: number;
+        hasPendingPricing?: boolean;
+        items?: Array<{
+          productId: string;
+          variantId: string;
+          verifiedPrice: number | null;
+          priceChanged: boolean;
+          available: boolean;
+        }>;
+      };
 
-        if (typeof valJson.codFee === 'number') {
-          verifiedCodFee = valJson.codFee;
-        }
-
-        if (valJson.valid === false) {
-          setPriceChangeNotice(
-            'One or more items in your bag are currently unavailable. Please review your bag before proceeding.'
-          );
-          setSubmitting(false);
-          return;
-        }
-
-        if (valJson.priceChanged && Array.isArray(valJson.items)) {
+      if (!confirmRes.ok || !confirmJson.confirmed) {
+        if (confirmJson.priceChanged && Array.isArray(confirmJson.items)) {
           const nextOverrides: Record<string, number | null> = { ...verifiedPriceOverrides };
-          valJson.items.forEach((vItem, idx) => {
+          confirmJson.items.forEach((vItem, idx) => {
             const match = resolvedCheckoutItems[idx];
             if (match && vItem.priceChanged) {
               nextOverrides[match.key] = vItem.verifiedPrice;
@@ -257,38 +361,59 @@ export const CheckoutPage: React.FC = () => {
           });
           setVerifiedPriceOverrides(nextOverrides);
           setPriceChangeNotice(
-            'Live store pricing was updated for one or more items. Please review the refreshed Order Summary and click Confirm again to proceed.'
+            'Live store pricing was updated for one or more items. Please review the refreshed Order Summary and click Confirm again.'
           );
           showToast('Order summary refreshed with latest live pricing.');
           setSubmitting(false);
           return;
         }
 
-        if (Array.isArray(valJson.items)) {
-          activeItems = resolvedCheckoutItems.map((item, idx) => ({
-            ...item,
-            unitPrice: valJson.items?.[idx]?.verifiedPrice ?? item.unitPrice,
-          }));
+        if (confirmJson.couponError) {
+          setCouponError(confirmJson.couponError);
+          setCouponSuccess('');
+          setAppliedCoupon(null);
+          showToast(confirmJson.couponError, 'error');
+          setSubmitting(false);
+          return;
         }
+
+        setPriceChangeNotice(
+          confirmJson.error || 'Unable to verify checkout totals right now. Please try again.'
+        );
+        setSubmitting(false);
+        return;
       }
+
+      if (Array.isArray(confirmJson.items)) {
+        activeItems = resolvedCheckoutItems.map((item, idx) => ({
+          ...item,
+          unitPrice: confirmJson.items?.[idx]?.verifiedPrice ?? item.unitPrice,
+        }));
+      }
+
+      orderNumber = confirmJson.orderNumber || orderNumber;
+      paymentVerificationRef = confirmJson.paymentVerificationRef;
+      finalSubtotal = typeof confirmJson.subtotal === 'number' ? confirmJson.subtotal : finalSubtotal;
+      finalDiscount = typeof confirmJson.discountAmount === 'number' ? confirmJson.discountAmount : 0;
+      verifiedDeliveryFee =
+        typeof confirmJson.deliveryFee === 'number'
+          ? confirmJson.deliveryFee
+          : paymentMethod === 'cod'
+            ? COD_DELIVERY_CHARGE_INR
+            : 0;
+      finalTotal =
+        typeof confirmJson.total === 'number'
+          ? confirmJson.total
+          : Math.max(0, finalSubtotal - finalDiscount) + verifiedDeliveryFee;
+      finalPending = Boolean(confirmJson.hasPendingPricing);
+      verifiedCouponCode = confirmJson.couponCode;
     } catch {
-      // Proceed gracefully if network validation times out
+      setPriceChangeNotice(
+        'Could not reach our server to verify prices and coupon eligibility. Please check your connection and try again.'
+      );
+      setSubmitting(false);
+      return;
     }
-
-    const finalSubtotal = activeItems.reduce(
-      (sum, item) => (item.unitPrice === null ? sum : sum + item.unitPrice * item.quantity),
-      0
-    );
-    const finalPending = activeItems.some((item) => item.unitPrice === null);
-    const finalDiscount =
-      appliedCoupon &&
-      finalSubtotal > 0 &&
-      (appliedCoupon.minOrderAmount <= 0 || finalSubtotal >= appliedCoupon.minOrderAmount)
-        ? Math.round((finalSubtotal * appliedCoupon.discountPercent) / 100)
-        : 0;
-    const finalTotal = Math.max(0, finalSubtotal - finalDiscount) + verifiedCodFee;
-
-    const orderNumber = `DO-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
 
     const orderItems: OrderItem[] = activeItems.map((item) => ({
       productId: item.productId,
@@ -314,9 +439,9 @@ export const CheckoutPage: React.FC = () => {
       items: orderItems,
       subtotal: finalSubtotal,
       discountAmount: finalDiscount,
-      couponCode: appliedCoupon?.code,
+      couponCode: verifiedCouponCode,
       paymentMethod,
-      codFee: verifiedCodFee,
+      codFee: verifiedDeliveryFee,
       total: finalTotal,
       hasPendingPricing: finalPending,
       status: 'pending_whatsapp',
@@ -348,14 +473,6 @@ export const CheckoutPage: React.FC = () => {
       // Ignore storage errors
     }
 
-    if (appliedCoupon?.code) {
-      void fetch('/api/coupons/redeem', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: appliedCoupon.code }),
-      }).catch(() => {});
-    }
-
     const whatsappPayload = {
       orderNumber,
       customerName: fullName.trim(),
@@ -367,9 +484,9 @@ export const CheckoutPage: React.FC = () => {
       items: orderItems,
       subtotal: finalSubtotal,
       discountAmount: finalDiscount,
-      couponCode: appliedCoupon?.code,
+      couponCode: verifiedCouponCode,
       paymentMethod,
-      codFee: verifiedCodFee,
+      codFee: verifiedDeliveryFee,
       total: finalTotal,
       hasPendingPricing: finalPending,
       whatsappNumber: storefront.whatsappNumber || '+91 7006804849',
@@ -380,10 +497,22 @@ export const CheckoutPage: React.FC = () => {
 
     setConfirmed({
       orderNumber,
+      paymentMethod,
+      paymentVerificationRef,
+      paymentVerified: paymentMethod === 'cod',
+      subtotal: finalSubtotal,
+      discountAmount: finalDiscount,
+      couponCode: verifiedCouponCode,
+      deliveryFee: verifiedDeliveryFee,
+      total: finalTotal,
+      hasPendingPricing: finalPending,
       whatsappUrl,
       messagePreview,
       savedToDatabase,
     });
+
+    setAppliedCoupon(null);
+    saveActiveCouponCode(null);
 
     if (isBuyNowMode) {
       setBuyNowItem(null);
@@ -392,6 +521,48 @@ export const CheckoutPage: React.FC = () => {
     }
     setSubmitting(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleVerifyOnlinePayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!confirmed || !confirmed.paymentVerificationRef) return;
+    setVerifyingPayment(true);
+    setPaymentVerifyError('');
+    try {
+      const res = await fetch('/api/payments/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderNumber: confirmed.orderNumber,
+          paymentVerificationRef: confirmed.paymentVerificationRef,
+          amount: confirmed.total,
+          transactionRef: upiRefInput.trim(),
+        }),
+      });
+      const json = (await res.json()) as {
+        verified?: boolean;
+        transactionRef?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.verified) {
+        setPaymentVerifyError(json.error || 'Could not verify payment reference.');
+        return;
+      }
+      setConfirmed((prev) =>
+        prev
+          ? {
+              ...prev,
+              paymentVerified: true,
+              paymentTransactionRef: json.transactionRef,
+            }
+          : prev
+      );
+      showToast('Online payment amount verified server-side');
+    } catch {
+      setPaymentVerifyError('Connection interrupted while verifying payment.');
+    } finally {
+      setVerifyingPayment(false);
+    }
   };
 
   const handleCopyMessage = async () => {
@@ -406,30 +577,113 @@ export const CheckoutPage: React.FC = () => {
     }
   };
 
-  // Post-Submission Verified Order Summary & WhatsApp Deep Link
+  // Post-Submission Verified Order Summary & Payment / WhatsApp Handoff
   if (confirmed) {
+    const isCodOrder = confirmed.paymentMethod === 'cod';
     return (
-      <main className="min-h-[70vh] bg-[#F5E3D8] py-8 sm:py-12">
+      <main className="min-h-[70vh] bg-[#F5E3D8] py-8 sm:py-12 pb-mobile-nav">
         <div className="max-w-2xl mx-auto px-4 sm:px-6">
-          <div className="bg-[#263D2B] text-[#F5E3D8] border border-[#263D2B]/25 rounded-xl p-6 sm:p-8 space-y-6">
+          <div className="bg-[#263D2B] text-[#F5E3D8] border border-[#D4AF6A]/45 rounded-2xl p-6 sm:p-8 space-y-6 shadow-lg">
             <div className="space-y-2">
-              <p className="text-xs font-medium text-[#A66A3F] inline-flex items-center gap-1.5">
+              <p className="text-xs font-semibold text-[#E8C987] inline-flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4" />
                 <span>
-                  {confirmed.savedToDatabase
-                    ? 'Order Request Recorded — Awaiting WhatsApp Confirmation'
-                    : 'Order Summary Ready for WhatsApp'}
+                  {isCodOrder
+                    ? 'Cash on Delivery Order Recorded — Server-Verified Total'
+                    : 'Online Payment Order Prepared — Discount Applied Server-Side'}
                 </span>
               </p>
               <h1 className="font-serif text-2xl sm:text-3xl text-[#F5E3D8]">
-                Reference {confirmed.orderNumber}
+                Order Reference {confirmed.orderNumber}
               </h1>
               <p className="text-sm text-[#F5E3D8]/80 leading-relaxed">
-                Your order details are prepared below. Tap <strong>Open in WhatsApp</strong> to
-                review and send the pre-filled message to Divine Organics ({storefront.whatsappNumber}).
-                Your order is confirmed once you send the WhatsApp message — no online payment has been charged.
+                {isCodOrder
+                  ? `Your discounted Cash on Delivery total (${formatINR(confirmed.total)}, including original ₹${confirmed.deliveryFee} COD delivery fee) is locked in. Tap Open in WhatsApp below to send your confirmed order.`
+                  : `Your server-verified Online Payment total is ${formatINR(confirmed.total)}. Complete payment for this exact discounted amount via UPI / Bank Transfer on WhatsApp confirmation (${storefront.whatsappNumber}).`}
               </p>
             </div>
+
+            {/* Verified Financial Breakdown */}
+            <div className="rounded-xl bg-[#1D3021] border border-[#D4AF6A]/35 p-4 space-y-2 text-sm">
+              <div className="flex justify-between text-[#F5E3D8]/80">
+                <span>Product Subtotal</span>
+                <span className="tabular-nums font-medium text-[#F5E3D8]">
+                  {confirmed.subtotal > 0 ? formatINR(confirmed.subtotal) : 'On confirmation'}
+                </span>
+              </div>
+              {confirmed.discountAmount > 0 && (
+                <div className="flex justify-between text-[#E8C987] font-medium">
+                  <span>
+                    Coupon Discount {confirmed.couponCode ? `(${confirmed.couponCode})` : ''}
+                  </span>
+                  <span className="tabular-nums">-{formatINR(confirmed.discountAmount)}</span>
+                </div>
+              )}
+              <div className="flex justify-between text-[#F5E3D8]/85">
+                <span>{isCodOrder ? 'Delivery Fee (COD)' : 'Delivery Fee (Online / Prepaid)'}</span>
+                <span className="tabular-nums font-medium text-[#F5E3D8]">
+                  {confirmed.deliveryFee > 0 ? formatINR(confirmed.deliveryFee) : '₹0'}
+                </span>
+              </div>
+              <div className="flex justify-between text-base font-semibold text-[#F5E3D8] pt-2 border-t border-[#F5E3D8]/15">
+                <span>Final Payable Amount</span>
+                <span className="tabular-nums text-[#E8C987]">
+                  {confirmed.subtotal > 0 ? formatINR(confirmed.total) : 'Confirmed on WhatsApp'}
+                </span>
+              </div>
+            </div>
+
+            {/* Online Payment / Pay Now Server Verification Box */}
+            {!isCodOrder && confirmed.subtotal > 0 && confirmed.paymentVerificationRef && (
+              <div className="rounded-xl bg-[#192B1D] border border-[#D4AF6A]/45 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#E8C987] inline-flex items-center gap-1.5">
+                    <CreditCard className="w-4 h-4" />
+                    <span>Online Payment Verification ({formatINR(confirmed.total)})</span>
+                  </span>
+                  {confirmed.paymentVerified && (
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#E8C987]">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Verified</span>
+                    </span>
+                  )}
+                </div>
+                {confirmed.paymentVerified ? (
+                  <p className="text-xs text-[#F5E3D8]/85">
+                    Payment of <strong>{formatINR(confirmed.total)}</strong> verified server-side
+                    {confirmed.paymentTransactionRef ? ` (Ref: ${confirmed.paymentTransactionRef})` : ''}.
+                  </p>
+                ) : (
+                  <form onSubmit={handleVerifyOnlinePayment} className="space-y-2.5">
+                    <p className="text-xs text-[#F5E3D8]/80 leading-relaxed">
+                      Pay exactly <strong>{formatINR(confirmed.total)}</strong> via UPI / Bank Transfer on
+                      WhatsApp ({storefront.whatsappNumber}), then optionally record your UPI / UTR reference
+                      below for instant server-side amount verification:
+                    </p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={upiRefInput}
+                        onChange={(e) => setUpiRefInput(e.target.value)}
+                        placeholder="UPI / UTR Reference (optional)"
+                        maxLength={60}
+                        className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-[#F5E3D8] text-[#263D2B] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={verifyingPayment}
+                        className="px-4 py-2 rounded-lg bg-[#A66A3F] hover:bg-[#8C5630] text-[#F5E3D8] text-xs font-semibold transition-colors disabled:opacity-50"
+                      >
+                        {verifyingPayment ? 'Verifying...' : `Verify ${formatINR(confirmed.total)}`}
+                      </button>
+                    </div>
+                    {paymentVerifyError && (
+                      <p className="text-xs text-[#E8C987]">{paymentVerifyError}</p>
+                    )}
+                  </form>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-col sm:flex-row gap-3">
               <a
@@ -627,11 +881,13 @@ export const CheckoutPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Payment Method Selection (Prepaid vs Cash on Delivery with ₹100 COD Delivery Charge) */}
+            {/* Payment Method Selection (Online Payment / Pay Now vs Cash on Delivery with ₹100 COD Fee) */}
             <div className="pt-2 border-t border-[#263D2B]/15 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-serif text-lg text-[#263D2B]">Payment Method</h3>
-                <span className="text-xs text-[#263D2B]/75">Confirmed on WhatsApp</span>
+                <span className="text-xs text-[#263D2B]/80">
+                  {appliedCoupon ? 'Coupon applies to both options' : 'Choose Online Payment or COD'}
+                </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Payment method">
@@ -647,21 +903,24 @@ export const CheckoutPage: React.FC = () => {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-sm">Online / Prepaid</span>
+                    <span className="font-semibold text-sm inline-flex items-center gap-1.5">
+                      <CreditCard className="w-4 h-4 shrink-0" />
+                      <span>Online Payment / Pay Now</span>
+                    </span>
                     <span
-                      className={`text-xs font-medium ${
-                        paymentMethod === 'prepaid' ? 'text-[#F5E3D8]/90' : 'text-[#A66A3F]'
+                      className={`text-xs font-medium shrink-0 ${
+                        paymentMethod === 'prepaid' ? 'text-[#E8C987]' : 'text-[#A66A3F]'
                       }`}
                     >
-                      No COD Fee
+                      ₹0 Delivery Fee
                     </span>
                   </div>
                   <p
-                    className={`mt-1 text-xs leading-relaxed ${
+                    className={`mt-1.5 text-xs leading-relaxed ${
                       paymentMethod === 'prepaid' ? 'text-[#F5E3D8]/80' : 'text-[#263D2B]/75'
                     }`}
                   >
-                    Pay via UPI or Bank Transfer once your order is confirmed on WhatsApp.
+                    Pay discounted total via UPI / Bank Transfer with server-side payment verification.
                   </p>
                 </button>
 
@@ -677,21 +936,24 @@ export const CheckoutPage: React.FC = () => {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-sm">Cash on Delivery</span>
+                    <span className="font-semibold text-sm inline-flex items-center gap-1.5">
+                      <Truck className="w-4 h-4 shrink-0" />
+                      <span>Cash on Delivery (COD)</span>
+                    </span>
                     <span
-                      className={`text-xs font-semibold tabular-nums ${
-                        paymentMethod === 'cod' ? 'text-[#F5E3D8]' : 'text-[#A66A3F]'
+                      className={`text-xs font-semibold tabular-nums shrink-0 ${
+                        paymentMethod === 'cod' ? 'text-[#E8C987]' : 'text-[#A66A3F]'
                       }`}
                     >
                       +{formatINR(COD_DELIVERY_CHARGE_INR)}
                     </span>
                   </div>
                   <p
-                    className={`mt-1 text-xs leading-relaxed ${
+                    className={`mt-1.5 text-xs leading-relaxed ${
                       paymentMethod === 'cod' ? 'text-[#F5E3D8]/80' : 'text-[#263D2B]/75'
                     }`}
                   >
-                    Pay in cash upon delivery. Includes ₹100 COD delivery handling charge.
+                    Pay discounted total in cash upon delivery. Includes original ₹100 COD delivery fee.
                   </p>
                 </button>
               </div>
@@ -701,13 +963,19 @@ export const CheckoutPage: React.FC = () => {
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full py-3 px-5 rounded-lg bg-[#A66A3F] hover:bg-[#8C5630] text-[#F5E3D8] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
+                className="w-full py-3.5 px-5 rounded-lg bg-[#A66A3F] hover:bg-[#8C5630] text-[#F5E3D8] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
               >
                 <MessageCircle className="w-4 h-4" />
-                <span>{submitting ? 'Validating Live Prices & Preparing...' : 'Confirm & Prepare WhatsApp Order'}</span>
+                <span>
+                  {submitting
+                    ? 'Verifying Prices & Coupon...'
+                    : paymentMethod === 'cod'
+                      ? `Place COD Order${subtotal > 0 ? ` (${formatINR(total)})` : ''}`
+                      : `Proceed to Pay Now${subtotal > 0 ? ` (${formatINR(total)})` : ''}`}
+                </span>
               </button>
               <p className="mt-2 text-xs text-[#263D2B]/75 text-center">
-                Prices and delivery charges are verified against live store records before generating your WhatsApp order message.
+                Product prices, coupon discounts, and delivery fees are verified on our server before order confirmation.
               </p>
             </div>
           </form>
@@ -740,75 +1008,116 @@ export const CheckoutPage: React.FC = () => {
               ))}
             </div>
 
-            {/* Coupon Code */}
-            <form onSubmit={handleApplyCoupon} className="pt-3 border-t border-[#F5E3D8]/15 space-y-2">
-              <label className="text-xs font-medium text-[#F5E3D8]/85 flex items-center gap-1.5">
-                <Tag className="w-3.5 h-3.5 text-[#A66A3F]" />
-                <span>Have a Spin &amp; Win Coupon?</span>
-              </label>
+            {/* Coupon Code Application Box */}
+            <form onSubmit={handleApplyCoupon} className="pt-3 border-t border-[#F5E3D8]/15 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="checkout-coupon-input" className="text-xs font-semibold text-[#F5E3D8] flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5 text-[#E8C987]" />
+                  <span>Have a Coupon Code?</span>
+                </label>
+                <Link
+                  to="/spin-and-win"
+                  className="text-[11px] font-medium text-[#E8C987] hover:underline"
+                >
+                  Spin &amp; Win
+                </Link>
+              </div>
+
               <div className="flex gap-2">
                 <input
+                  id="checkout-coupon-input"
                   type="text"
                   value={couponInput}
-                  onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                  placeholder="Enter code"
-                  className="flex-1 px-3 py-2 text-xs font-mono uppercase rounded-lg bg-[#F5E3D8] text-[#263D2B] focus:outline-none"
+                  onChange={(e) => {
+                    setCouponInput(e.target.value.toUpperCase());
+                    setCouponError('');
+                  }}
+                  placeholder="Enter coupon code"
+                  className="flex-1 px-3 py-2 text-xs font-mono uppercase rounded-lg bg-[#F5E3D8] text-[#263D2B] placeholder:text-[#263D2B]/50 focus:outline-none focus:ring-2 focus:ring-[#D4AF6A]"
                 />
                 <button
                   type="submit"
                   disabled={validatingCoupon}
-                  className="px-4 py-2 rounded-lg bg-[#A66A3F] hover:bg-[#8C5630] text-[#F5E3D8] text-xs font-semibold transition-colors"
+                  className="px-4 py-2 rounded-lg bg-[#A66A3F] hover:bg-[#8C5630] text-[#F5E3D8] text-xs font-semibold uppercase tracking-wider transition-colors disabled:opacity-50"
                 >
                   {validatingCoupon ? '...' : 'Apply'}
                 </button>
               </div>
-              {couponError && <p className="text-xs text-[#F5E3D8] bg-[#A66A3F]/30 px-2.5 py-1 rounded">{couponError}</p>}
+
+              {couponError && (
+                <p
+                  role="alert"
+                  className="text-xs text-[#F5E3D8] bg-[#A66A3F]/35 border border-[#E8C987]/40 px-3 py-2 rounded-lg"
+                >
+                  {couponError}
+                </p>
+              )}
+
+              {couponSuccess && appliedCoupon && (
+                <p
+                  role="status"
+                  className="text-xs text-[#E8C987] bg-[#1D3021] border border-[#D4AF6A]/45 px-3 py-2 rounded-lg"
+                >
+                  {couponSuccess}
+                </p>
+              )}
+
               {appliedCoupon && (
-                <div className="flex items-center justify-between text-xs text-[#F5E3D8] bg-[#1D3021] px-3 py-1.5 rounded-lg">
-                  <span>
-                    <strong className="font-mono">{appliedCoupon.code}</strong> ({appliedCoupon.discountPercent}% off)
+                <div className="flex items-center justify-between gap-2 text-xs text-[#F5E3D8] bg-[#1D3021] border border-[#D4AF6A]/60 px-3 py-2 rounded-lg">
+                  <span className="truncate">
+                    Active: <strong className="font-mono text-[#E8C987]">{appliedCoupon.code}</strong> ({appliedCoupon.discountPercent}% off)
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAppliedCoupon(null);
-                      setCouponInput('');
-                    }}
-                    aria-label="Remove coupon"
+                    onClick={handleRemoveCoupon}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#A66A3F]/35 hover:bg-[#A66A3F] text-[#F5E3D8] text-[11px] font-semibold uppercase tracking-wider transition-colors shrink-0"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3" />
+                    <span>Remove</span>
                   </button>
                 </div>
               )}
             </form>
 
+            {/* Clear Itemized Breakdown: Final Payable = Product Subtotal - Coupon Discount + Delivery Fee */}
             <div className="space-y-2 text-sm border-t border-[#F5E3D8]/15 pt-4">
-              <div className="flex justify-between text-[#F5E3D8]/80">
-                <span>Subtotal</span>
+              <div className="flex justify-between text-[#F5E3D8]/85">
+                <span>Product Subtotal</span>
                 <span className="tabular-nums font-medium text-[#F5E3D8]">
                   {subtotal > 0 ? formatINR(subtotal) : 'On confirmation'}
                 </span>
               </div>
               {discountAmount > 0 && (
-                <div className="flex justify-between text-[#F5E3D8]">
-                  <span>Discount</span>
+                <div className="flex justify-between text-[#E8C987] font-medium">
+                  <span>
+                    Coupon Discount{appliedCoupon ? ` (${appliedCoupon.code})` : ''}
+                  </span>
                   <span className="tabular-nums">-{formatINR(discountAmount)}</span>
                 </div>
               )}
               <div className="flex justify-between text-[#F5E3D8]/85">
                 <span>
-                  {paymentMethod === 'cod' ? 'COD Delivery Charge' : 'Payment Mode'}
+                  {paymentMethod === 'cod' ? 'Delivery Fee (COD)' : 'Delivery Fee'}
                 </span>
                 <span className="tabular-nums font-medium text-[#F5E3D8]">
-                  {paymentMethod === 'cod' ? `+${formatINR(codFee)}` : 'Prepaid (₹0 COD Fee)'}
+                  {paymentMethod === 'cod' ? formatINR(codFee) : '₹0 (Online / Prepaid)'}
                 </span>
               </div>
-              <div className="flex justify-between text-base font-semibold text-[#F5E3D8] pt-2 border-t border-[#F5E3D8]/15">
-                <span>Total Payable</span>
-                <span className="tabular-nums">
-                  {subtotal > 0 ? formatINR(total) : paymentMethod === 'cod' ? `${formatINR(codFee)} + Product Price` : 'Confirmed on WhatsApp'}
+              <div className="flex justify-between text-base font-semibold text-[#F5E3D8] pt-2.5 border-t border-[#F5E3D8]/20">
+                <span>Final Payable Amount</span>
+                <span className="tabular-nums text-[#E8C987]">
+                  {subtotal > 0
+                    ? formatINR(total)
+                    : paymentMethod === 'cod'
+                      ? `${formatINR(codFee)} + Product Price`
+                      : 'Confirmed on WhatsApp'}
                 </span>
               </div>
+              {discountAmount > 0 && (
+                <p className="text-[11px] text-[#F5E3D8]/70 pt-0.5">
+                  Discount applied strictly to Product Subtotal. Delivery fee remains unchanged.
+                </p>
+              )}
             </div>
           </aside>
         </div>

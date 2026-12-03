@@ -46,11 +46,14 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// HMAC signing secret for server-issued Spin & Win coupons
+// HMAC signing secret for server-issued Spin & Win coupons & payment verification refs
 const COUPON_SECRET =
   process.env.COUPON_SIGNING_SECRET && process.env.COUPON_SIGNING_SECRET.length >= 16
     ? process.env.COUPON_SIGNING_SECRET
     : crypto.randomBytes(32).toString('hex');
+
+const COD_DELIVERY_CHARGE_INR = 100;
+const GUEST_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days independent guest session
 
 interface SpinRewardConfig {
   id: string;
@@ -70,32 +73,368 @@ const DEFAULT_SPIN_CONFIG: SpinConfig = {
   enabled: true,
   validityDays: 7,
   rewards: [
-    { id: 'r1', label: '2% Off', discountPercent: 2, probability: 35, minOrderAmount: 500 },
-    { id: 'r2', label: 'No Prize', discountPercent: 0, probability: 30, minOrderAmount: 0 },
-    { id: 'r3', label: '3% Off', discountPercent: 3, probability: 20, minOrderAmount: 750 },
-    { id: 'r4', label: 'No Prize', discountPercent: 0, probability: 15, minOrderAmount: 0 },
+    { id: 'r1', label: '2% OFF', discountPercent: 2, probability: 30, minOrderAmount: 499 },
+    { id: 'r2', label: '5% OFF', discountPercent: 5, probability: 16, minOrderAmount: 999 },
+    { id: 'r3', label: '3% OFF', discountPercent: 3, probability: 25, minOrderAmount: 599 },
+    { id: 'r4', label: '8% OFF', discountPercent: 8, probability: 7, minOrderAmount: 1499 },
+    { id: 'r5', label: '4% OFF', discountPercent: 4, probability: 18, minOrderAmount: 799 },
+    { id: 'r6', label: '10% OFF', discountPercent: 10, probability: 4, minOrderAmount: 1999 },
   ],
 };
 
 interface IssuedCouponRecord {
+  couponId: string;
   code: string;
+  sessionId: string;
   discountPercent: number;
   minOrderAmount: number;
+  createdAt: number;
   expiresAt: number;
+  singleUse: boolean;
   redeemed: boolean;
+  redeemedAt?: number;
+  redeemedOrderNumber?: string;
+  redeemedPaymentMethod?: 'prepaid' | 'cod';
   label: string;
   signature: string;
 }
 
-const issuedCoupons = new Map<string, IssuedCouponRecord>();
-const spinRateLimit = new Map<string, number>();
+interface GuestSpinSessionRecord {
+  sessionId: string;
+  tokenHash: string;
+  createdAt: number;
+  expiresAt: number;
+  hasSpun: boolean;
+  spunAt?: number;
+  segmentIndex?: number;
+  won?: boolean;
+  reward?: {
+    id: string;
+    label: string;
+    discountPercent: number;
+    minOrderAmount: number;
+  };
+  couponCode?: string;
+  message?: string;
+}
 
-function signCouponPayload(code: string, discountPercent: number, expiresAt: number): string {
+interface VerifiedOrderRecord {
+  orderNumber: string;
+  sessionId?: string;
+  paymentMethod: 'prepaid' | 'cod';
+  subtotal: number;
+  discountAmount: number;
+  couponCode?: string;
+  deliveryFee: number;
+  total: number;
+  verificationRef: string;
+  paymentVerified: boolean;
+  paymentTransactionRef?: string;
+  createdAt: number;
+}
+
+const DATA_DIR = path.resolve(__dirname, '.data');
+const SPIN_STORE_FILE = path.resolve(DATA_DIR, 'spin-coupons-store.json');
+
+const issuedCoupons = new Map<string, IssuedCouponRecord>();
+const guestSessions = new Map<string, GuestSpinSessionRecord>();
+const verifiedOrders = new Map<string, VerifiedOrderRecord>();
+const inFlightSpins = new Set<string>();
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function signCouponPayload(
+  couponId: string,
+  code: string,
+  sessionId: string,
+  discountPercent: number,
+  expiresAt: number
+): string {
   return crypto
     .createHmac('sha256', COUPON_SECRET)
-    .update(`${code}|${discountPercent}|${expiresAt}`)
+    .update(`${couponId}|${code}|${sessionId}|${discountPercent}|${expiresAt}`)
     .digest('hex')
-    .slice(0, 16);
+    .slice(0, 24);
+}
+
+function signPaymentVerification(
+  orderNumber: string,
+  paymentMethod: string,
+  subtotal: number,
+  discountAmount: number,
+  deliveryFee: number,
+  total: number
+): string {
+  return crypto
+    .createHmac('sha256', COUPON_SECRET)
+    .update(`${orderNumber}|${paymentMethod}|${subtotal}|${discountAmount}|${deliveryFee}|${total}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function loadPersistedSpinStore(): void {
+  try {
+    if (!fs.existsSync(SPIN_STORE_FILE)) return;
+    const raw = fs.readFileSync(SPIN_STORE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as {
+      coupons?: IssuedCouponRecord[];
+      sessions?: GuestSpinSessionRecord[];
+      orders?: VerifiedOrderRecord[];
+    };
+    const now = Date.now();
+    if (Array.isArray(parsed.sessions)) {
+      for (const s of parsed.sessions) {
+        if (s?.sessionId && s?.tokenHash && now - s.createdAt < 30 * 24 * 60 * 60 * 1000) {
+          guestSessions.set(s.sessionId, s);
+        }
+      }
+    }
+    if (Array.isArray(parsed.coupons)) {
+      for (const c of parsed.coupons) {
+        if (c?.code && c?.couponId && now - c.createdAt < 60 * 24 * 60 * 60 * 1000) {
+          c.signature = signCouponPayload(
+            c.couponId,
+            c.code,
+            c.sessionId || '',
+            c.discountPercent,
+            c.expiresAt
+          );
+          issuedCoupons.set(c.code, c);
+        }
+      }
+    }
+    if (Array.isArray(parsed.orders)) {
+      for (const o of parsed.orders) {
+        if (o?.orderNumber && now - o.createdAt < 30 * 24 * 60 * 60 * 1000) {
+          verifiedOrders.set(o.orderNumber, o);
+        }
+      }
+    }
+  } catch {
+    // Start cleanly if persistence file does not exist or is unreadable
+  }
+}
+
+let persistTimer: NodeJS.Timeout | null = null;
+function schedulePersistSpinStore(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const payload = JSON.stringify({
+        sessions: Array.from(guestSessions.values()).slice(-5000),
+        coupons: Array.from(issuedCoupons.values()).slice(-5000),
+        orders: Array.from(verifiedOrders.values()).slice(-2000),
+      });
+      const tmpPath = `${SPIN_STORE_FILE}.tmp`;
+      if (tmpPath.startsWith(DATA_DIR + path.sep)) {
+        fs.writeFileSync(tmpPath, payload, 'utf-8');
+        fs.renameSync(tmpPath, SPIN_STORE_FILE);
+      }
+    } catch {
+      // Non-fatal persistence error; in-memory state stays authoritative
+    }
+  }, 150);
+}
+
+loadPersistedSpinStore();
+
+function createFreshGuestSession(): {
+  record: GuestSpinSessionRecord;
+  sessionToken: string;
+} {
+  const now = Date.now();
+  const sessionId = `gs_${crypto.randomBytes(12).toString('hex')}`;
+  const sessionToken = crypto.randomBytes(32).toString('hex');
+  const record: GuestSpinSessionRecord = {
+    sessionId,
+    tokenHash: hashSessionToken(sessionToken),
+    createdAt: now,
+    expiresAt: now + GUEST_SESSION_TTL_MS,
+    hasSpun: false,
+  };
+  guestSessions.set(sessionId, record);
+  schedulePersistSpinStore();
+  return { record, sessionToken };
+}
+
+function extractGuestCredentials(req: express.Request): {
+  sessionId: string;
+  sessionToken: string;
+} {
+  const headerId = typeof req.headers['x-guest-session-id'] === 'string' ? req.headers['x-guest-session-id'] : '';
+  const headerToken =
+    typeof req.headers['x-guest-session-token'] === 'string' ? req.headers['x-guest-session-token'] : '';
+  const bodyId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+  const bodyToken = typeof req.body?.sessionToken === 'string' ? req.body.sessionToken : '';
+  return {
+    sessionId: (headerId || bodyId).trim().slice(0, 80),
+    sessionToken: (headerToken || bodyToken).trim().slice(0, 128),
+  };
+}
+
+function verifyGuestSession(
+  sessionId: string,
+  sessionToken: string
+):
+  | { status: 'valid'; session: GuestSpinSessionRecord }
+  | { status: 'expired'; session: GuestSpinSessionRecord }
+  | { status: 'invalid' } {
+  if (!sessionId || !sessionToken || !/^gs_[a-f0-9]{16,40}$/.test(sessionId)) {
+    return { status: 'invalid' };
+  }
+  const session = guestSessions.get(sessionId);
+  if (!session) return { status: 'invalid' };
+  const candidateHash = hashSessionToken(sessionToken);
+  if (!timingSafeHexEqual(candidateHash, session.tokenHash)) {
+    return { status: 'invalid' };
+  }
+  if (Date.now() > session.expiresAt) {
+    return { status: 'expired', session };
+  }
+  return { status: 'valid', session };
+}
+
+function formatCouponSummary(record: IssuedCouponRecord) {
+  return {
+    couponId: record.couponId,
+    code: record.code,
+    label: record.label,
+    discountPercent: record.discountPercent,
+    minOrderAmount: record.minOrderAmount,
+    expiresAt: new Date(record.expiresAt).toISOString(),
+    redeemed: record.redeemed,
+    expired: Date.now() > record.expiresAt,
+    singleUse: record.singleUse,
+  };
+}
+
+function validateCouponServerSide(params: {
+  rawCode: string;
+  subtotal: number;
+  sessionId?: string;
+  sessionToken?: string;
+}):
+  | {
+      valid: true;
+      record: IssuedCouponRecord;
+      discountAmount: number;
+    }
+  | {
+      valid: false;
+      statusCode: number;
+      error: string;
+      errorCode: string;
+    } {
+  const code = params.rawCode.trim().toUpperCase();
+  const subtotal = Math.max(0, Number(params.subtotal) || 0);
+
+  if (!code || !/^[A-Z0-9-]{4,40}$/.test(code)) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'Please enter a valid coupon code.',
+      errorCode: 'INVALID_FORMAT',
+    };
+  }
+
+  const record = issuedCoupons.get(code);
+  if (!record) {
+    return {
+      valid: false,
+      statusCode: 404,
+      error: 'Invalid coupon code. Please verify the code and try again.',
+      errorCode: 'NOT_FOUND',
+    };
+  }
+
+  const expectedSig = signCouponPayload(
+    record.couponId,
+    record.code,
+    record.sessionId,
+    record.discountPercent,
+    record.expiresAt
+  );
+  if (record.signature !== expectedSig) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'Coupon verification failed. Please spin again in a fresh session.',
+      errorCode: 'INTEGRITY_FAILED',
+    };
+  }
+
+  if (record.redeemed) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'This coupon code has already been redeemed and cannot be reused.',
+      errorCode: 'ALREADY_USED',
+    };
+  }
+
+  if (Date.now() > record.expiresAt) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'This coupon code has expired.',
+      errorCode: 'EXPIRED',
+    };
+  }
+
+  if (record.sessionId) {
+    const auth = verifyGuestSession(params.sessionId || '', params.sessionToken || '');
+    if (auth.status === 'expired') {
+      return {
+        valid: false,
+        statusCode: 401,
+        error: 'Your guest session has expired. Please spin again for a fresh coupon.',
+        errorCode: 'SESSION_EXPIRED',
+      };
+    }
+    if (auth.status !== 'valid' || auth.session.sessionId !== record.sessionId) {
+      return {
+        valid: false,
+        statusCode: 403,
+        error: 'This coupon is tied to another guest session. Spin the wheel to unlock your own code.',
+        errorCode: 'SESSION_MISMATCH',
+      };
+    }
+  }
+
+  if (subtotal > 0 && record.minOrderAmount > 0 && subtotal < record.minOrderAmount) {
+    const remaining = Math.ceil(record.minOrderAmount - subtotal);
+    return {
+      valid: false,
+      statusCode: 400,
+      error: `Minimum product subtotal of ₹${record.minOrderAmount} required (add ₹${remaining} more in products).`,
+      errorCode: 'MIN_ORDER_NOT_MET',
+    };
+  }
+
+  // Discount applies STRICTLY to the actual product subtotal only (never delivery fee)
+  const discountAmount =
+    subtotal > 0 ? Math.min(subtotal, Math.round((subtotal * record.discountPercent) / 100)) : 0;
+
+  return {
+    valid: true,
+    record,
+    discountAmount,
+  };
 }
 
 // Parse Firestore REST value helper
@@ -200,12 +539,26 @@ async function fetchLiveSpinConfig(): Promise<SpinConfig> {
       .map((r, idx) => ({
         id: typeof r.id === 'string' && r.id ? r.id : `r${idx + 1}`,
         label: typeof r.label === 'string' && r.label ? r.label.slice(0, 40) : 'No Prize',
-        discountPercent: Math.max(0, Math.min(10, Number(r.discountPercent) || 0)),
+        discountPercent: Math.max(0, Math.min(20, Number(r.discountPercent) || 0)),
         probability: Math.max(0, Math.min(100, Number(r.probability) || 0)),
         minOrderAmount: Math.max(0, Number(r.minOrderAmount) || 0),
       }));
     const totalProb = sanitizedRewards.reduce((acc, r) => acc + r.probability, 0);
     if (totalProb <= 0) return DEFAULT_SPIN_CONFIG;
+
+    const isLegacyDefault =
+      sanitizedRewards.length === 4 &&
+      sanitizedRewards[0]?.id === 'r1' &&
+      sanitizedRewards[1]?.discountPercent === 0 &&
+      sanitizedRewards[3]?.discountPercent === 0;
+    if (isLegacyDefault) {
+      return {
+        enabled: data.enabled !== false,
+        validityDays: Math.max(1, Math.min(60, Number(data.validityDays) || 7)),
+        rewards: DEFAULT_SPIN_CONFIG.rewards,
+      };
+    }
+
     return {
       enabled: data.enabled !== false,
       validityDays: Math.max(1, Math.min(60, Number(data.validityDays) || 7)),
@@ -247,22 +600,7 @@ async function startServer() {
     res.json({ status: 'ok', brand: 'DIVINE ORGANICS' });
   });
 
-  // ===========================================================================
-  // Server-Side Checkout Price Validation (Section 6.10)
-  // Fetches live approved product documents from Firestore REST API so checkout
-  // never relies blindly on frontend cart prices.
-  // ===========================================================================
-  app.post('/api/checkout/validate-prices', async (req, res) => {
-    const COD_DELIVERY_CHARGE_INR = 100;
-    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 50) : [];
-    const paymentMethod = req.body?.paymentMethod === 'cod' ? 'cod' : 'prepaid';
-    const codFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
-
-    if (rawItems.length === 0) {
-      res.status(400).json({ valid: false, error: 'No items provided for checkout validation.' });
-      return;
-    }
-
+  async function verifyCheckoutItemsServerSide(rawItems: unknown[]) {
     const validatedItems: Array<{
       productId: string;
       sku: string;
@@ -280,7 +618,8 @@ async function startServer() {
     let subtotal = 0;
     let hasPendingPricing = false;
 
-    for (const item of rawItems) {
+    for (const raw of rawItems) {
+      const item = raw as Record<string, unknown> | null;
       const productId = typeof item?.productId === 'string' ? item.productId.trim() : '';
       const sku = typeof item?.sku === 'string' ? item.sku.trim().slice(0, 40) : '';
       const variantId = typeof item?.variantId === 'string' ? item.variantId.trim().slice(0, 80) : '';
@@ -290,8 +629,7 @@ async function startServer() {
         item?.unitPrice === null || item?.unitPrice === undefined ? null : Number(item.unitPrice);
 
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(productId)) {
-        res.status(400).json({ valid: false, error: 'Invalid product identifier in checkout payload.' });
-        return;
+        return { error: 'Invalid product identifier in checkout payload.' as const };
       }
 
       const liveProduct = await fetchLiveProductFromFirestore(productId);
@@ -347,15 +685,257 @@ async function startServer() {
       });
     }
 
+    return {
+      validatedItems,
+      anyPriceChanged,
+      subtotal,
+      hasPendingPricing,
+    };
+  }
+
+  // Server-Side Checkout Price, Coupon & Delivery Fee Validation
+  app.post('/api/checkout/validate-prices', async (req, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 50) : [];
+    const paymentMethod: 'prepaid' | 'cod' = req.body?.paymentMethod === 'cod' ? 'cod' : 'prepaid';
+    const deliveryFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
+    const rawCouponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim() : '';
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ valid: false, error: 'No items provided for checkout validation.' });
+      return;
+    }
+
+    const itemResult = await verifyCheckoutItemsServerSide(rawItems);
+    if ('error' in itemResult) {
+      res.status(400).json({ valid: false, error: itemResult.error });
+      return;
+    }
+
+    const { validatedItems, anyPriceChanged, subtotal, hasPendingPricing } = itemResult;
+
+    let discountAmount = 0;
+    let couponValid = false;
+    let couponDiscountPercent = 0;
+    let appliedCouponCode: string | undefined;
+    let couponError: string | undefined;
+
+    if (rawCouponCode) {
+      const couponCheck = validateCouponServerSide({
+        rawCode: rawCouponCode,
+        subtotal,
+        sessionId,
+        sessionToken,
+      });
+      if (couponCheck.valid) {
+        couponValid = true;
+        discountAmount = couponCheck.discountAmount;
+        couponDiscountPercent = couponCheck.record.discountPercent;
+        appliedCouponCode = couponCheck.record.code;
+      } else {
+        couponError = couponCheck.error;
+      }
+    }
+
+    const discountedSubtotal = Math.max(0, subtotal - discountAmount);
+    const finalPayable = discountedSubtotal + deliveryFee;
+
     res.json({
       valid: validatedItems.every((i) => i.available),
       priceChanged: anyPriceChanged,
       subtotal,
+      discountAmount,
+      discountedSubtotal,
+      couponValid,
+      couponCode: appliedCouponCode,
+      couponDiscountPercent,
+      couponError,
       paymentMethod,
-      codFee,
-      total: subtotal + codFee,
+      deliveryFee,
+      codFee: deliveryFee,
+      total: finalPayable,
       hasPendingPricing,
       items: validatedItems,
+    });
+  });
+
+  // Atomic Server-Side Checkout Confirmation & Single-Use Coupon Redemption
+  app.post('/api/checkout/confirm', async (req, res) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 50) : [];
+    const paymentMethod: 'prepaid' | 'cod' = req.body?.paymentMethod === 'cod' ? 'cod' : 'prepaid';
+    const deliveryFee = paymentMethod === 'cod' ? COD_DELIVERY_CHARGE_INR : 0;
+    const rawCouponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim() : '';
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ confirmed: false, error: 'Your checkout bag is empty.' });
+      return;
+    }
+
+    const itemResult = await verifyCheckoutItemsServerSide(rawItems);
+    if ('error' in itemResult) {
+      res.status(400).json({ confirmed: false, error: itemResult.error });
+      return;
+    }
+
+    const { validatedItems, anyPriceChanged, subtotal, hasPendingPricing } = itemResult;
+
+    if (!validatedItems.every((i) => i.available)) {
+      res.status(400).json({
+        confirmed: false,
+        error: 'One or more items in your bag are currently unavailable.',
+        items: validatedItems,
+      });
+      return;
+    }
+
+    if (anyPriceChanged) {
+      res.status(409).json({
+        confirmed: false,
+        priceChanged: true,
+        error: 'Live store pricing was updated for one or more items. Please review the refreshed summary.',
+        items: validatedItems,
+      });
+      return;
+    }
+
+    let discountAmount = 0;
+    let appliedCouponRecord: IssuedCouponRecord | null = null;
+
+    if (rawCouponCode) {
+      const couponCheck = validateCouponServerSide({
+        rawCode: rawCouponCode,
+        subtotal,
+        sessionId,
+        sessionToken,
+      });
+      if (!couponCheck.valid) {
+        res.status(couponCheck.statusCode).json({
+          confirmed: false,
+          couponError: couponCheck.error,
+          error: couponCheck.error,
+        });
+        return;
+      }
+      appliedCouponRecord = couponCheck.record;
+      discountAmount = couponCheck.discountAmount;
+    }
+
+    const discountedSubtotal = Math.max(0, subtotal - discountAmount);
+    const finalPayable = discountedSubtotal + deliveryFee;
+    const orderNumber = `DO-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+
+    if (appliedCouponRecord) {
+      if (appliedCouponRecord.redeemed) {
+        res.status(400).json({
+          confirmed: false,
+          couponError: 'This coupon code has already been redeemed.',
+          error: 'This coupon code has already been redeemed.',
+        });
+        return;
+      }
+      appliedCouponRecord.redeemed = true;
+      appliedCouponRecord.redeemedAt = Date.now();
+      appliedCouponRecord.redeemedOrderNumber = orderNumber;
+      appliedCouponRecord.redeemedPaymentMethod = paymentMethod;
+      issuedCoupons.set(appliedCouponRecord.code, appliedCouponRecord);
+    }
+
+    const verificationRef = signPaymentVerification(
+      orderNumber,
+      paymentMethod,
+      subtotal,
+      discountAmount,
+      deliveryFee,
+      finalPayable
+    );
+
+    verifiedOrders.set(orderNumber, {
+      orderNumber,
+      sessionId: sessionId || undefined,
+      paymentMethod,
+      subtotal,
+      discountAmount,
+      couponCode: appliedCouponRecord?.code,
+      deliveryFee,
+      total: finalPayable,
+      verificationRef,
+      paymentVerified: paymentMethod === 'cod',
+      createdAt: Date.now(),
+    });
+    schedulePersistSpinStore();
+
+    res.json({
+      confirmed: true,
+      orderNumber,
+      paymentMethod,
+      paymentVerificationRef: verificationRef,
+      subtotal,
+      discountAmount,
+      discountedSubtotal,
+      couponCode: appliedCouponRecord?.code,
+      couponDiscountPercent: appliedCouponRecord?.discountPercent || 0,
+      deliveryFee,
+      codFee: deliveryFee,
+      total: finalPayable,
+      hasPendingPricing,
+      items: validatedItems,
+    });
+  });
+
+  // Server-side Online Payment / Pay Now verification
+  app.post('/api/payments/verify', (req, res) => {
+    const orderNumber = typeof req.body?.orderNumber === 'string' ? req.body.orderNumber.trim().slice(0, 40) : '';
+    const verificationRef =
+      typeof req.body?.paymentVerificationRef === 'string' ? req.body.paymentVerificationRef.trim().slice(0, 64) : '';
+    const transactionRef =
+      typeof req.body?.transactionRef === 'string' ? req.body.transactionRef.trim().slice(0, 80) : '';
+    const claimedAmount = Number(req.body?.amount);
+
+    const order = verifiedOrders.get(orderNumber);
+    if (!order) {
+      res.status(404).json({ verified: false, error: 'Order payment record not found.' });
+      return;
+    }
+
+    const expectedRef = signPaymentVerification(
+      order.orderNumber,
+      order.paymentMethod,
+      order.subtotal,
+      order.discountAmount,
+      order.deliveryFee,
+      order.total
+    );
+
+    if (!verificationRef || verificationRef !== expectedRef) {
+      res.status(403).json({ verified: false, error: 'Payment verification signature mismatch.' });
+      return;
+    }
+
+    if (Number.isFinite(claimedAmount) && Math.round(claimedAmount) !== Math.round(order.total)) {
+      res.status(400).json({
+        verified: false,
+        error: 'Submitted payment amount does not match the server-verified discounted total.',
+        expectedAmount: order.total,
+      });
+      return;
+    }
+
+    order.paymentVerified = true;
+    order.paymentTransactionRef = transactionRef || `UPI-${order.orderNumber}`;
+    verifiedOrders.set(orderNumber, order);
+    schedulePersistSpinStore();
+
+    res.json({
+      verified: true,
+      orderNumber: order.orderNumber,
+      paymentMethod: order.paymentMethod,
+      subtotal: order.subtotal,
+      discountAmount: order.discountAmount,
+      deliveryFee: order.deliveryFee,
+      totalPaid: order.total,
+      couponCode: order.couponCode,
+      transactionRef: order.paymentTransactionRef,
     });
   });
 
@@ -959,7 +1539,7 @@ ${catalogueSummary}`;
     }
   );
 
-  // Public Spin & Win config
+  // Public Spin & Win config (no login required)
   app.get('/api/spin/config', async (_req, res) => {
     const config = await fetchLiveSpinConfig();
     res.json({
@@ -974,153 +1554,278 @@ ${catalogueSummary}`;
     });
   });
 
-  // Cryptographically weighted server-side Spin & Win draw
-  app.post('/api/spin', async (req, res) => {
-    const clientKey =
-      (typeof req.body?.sessionId === 'string' && req.body.sessionId.slice(0, 64)) ||
-      req.ip ||
-      'guest';
+  // Independent Guest Session Initialization & Restoration (Zero Login Required)
+  app.post('/api/spin/session', (req, res) => {
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
+    const forceNew = req.body?.forceNew === true;
 
-    const now = Date.now();
-    const lastSpin = spinRateLimit.get(clientKey) || 0;
-    if (now - lastSpin < 4000) {
-      res.status(429).json({ error: 'Please wait a moment before spinning again.' });
+    if (!forceNew && sessionId && sessionToken) {
+      const check = verifyGuestSession(sessionId, sessionToken);
+      if (check.status === 'valid') {
+        const s = check.session;
+        const couponRecord = s.couponCode ? issuedCoupons.get(s.couponCode) : undefined;
+        res.json({
+          sessionId: s.sessionId,
+          sessionToken,
+          expiresAt: new Date(s.expiresAt).toISOString(),
+          sessionExpired: false,
+          hasSpun: s.hasSpun,
+          spinResult: s.hasSpun
+            ? {
+                won: Boolean(s.won),
+                segmentIndex: s.segmentIndex ?? 0,
+                reward: s.reward,
+                coupon: couponRecord ? formatCouponSummary(couponRecord) : undefined,
+                message: s.message,
+              }
+            : null,
+        });
+        return;
+      }
+
+      if (check.status === 'expired') {
+        const fresh = createFreshGuestSession();
+        res.json({
+          sessionId: fresh.record.sessionId,
+          sessionToken: fresh.sessionToken,
+          expiresAt: new Date(fresh.record.expiresAt).toISOString(),
+          sessionExpired: true,
+          hasSpun: false,
+          spinResult: null,
+        });
+        return;
+      }
+    }
+
+    const fresh = createFreshGuestSession();
+    res.json({
+      sessionId: fresh.record.sessionId,
+      sessionToken: fresh.sessionToken,
+      expiresAt: new Date(fresh.record.expiresAt).toISOString(),
+      sessionExpired: false,
+      hasSpun: false,
+      spinResult: null,
+    });
+  });
+
+  // Cryptographically Weighted Server-Side Spin & Win Draw (Independent per Guest)
+  app.post('/api/spin', async (req, res) => {
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
+    const auth = verifyGuestSession(sessionId, sessionToken);
+
+    if (auth.status === 'expired') {
+      res.status(401).json({
+        error: 'Your guest session expired. Starting a fresh session so you can spin.',
+        code: 'SESSION_EXPIRED',
+      });
+      return;
+    }
+
+    if (auth.status !== 'valid') {
+      res.status(401).json({
+        error: 'Unable to verify guest session. Please refresh to initialize your spin session.',
+        code: 'SESSION_INVALID',
+      });
+      return;
+    }
+
+    const session = auth.session;
+
+    if (inFlightSpins.has(session.sessionId)) {
+      res.status(409).json({
+        error: 'Your wheel spin is already in progress.',
+        code: 'SPIN_IN_PROGRESS',
+      });
+      return;
+    }
+
+    if (session.hasSpun) {
+      const existingCoupon = session.couponCode ? issuedCoupons.get(session.couponCode) : undefined;
+      res.status(409).json({
+        alreadySpun: true,
+        code: 'ALREADY_SPUN',
+        error: 'You have already unlocked your Spin & Win privilege for this guest session.',
+        existingResult: {
+          won: Boolean(session.won),
+          segmentIndex: session.segmentIndex ?? 0,
+          reward: session.reward,
+          coupon: existingCoupon ? formatCouponSummary(existingCoupon) : undefined,
+          message: session.message,
+        },
+      });
       return;
     }
 
     const config = await fetchLiveSpinConfig();
     if (!config.enabled) {
-      res.status(403).json({ error: 'Spin & Win is currently paused by the store.' });
+      res.status(403).json({ error: 'Spin & Win is currently paused by Divine Organics.' });
       return;
     }
 
-    spinRateLimit.set(clientKey, now);
-
-    const totalWeight = config.rewards.reduce((sum, r) => sum + Math.round(r.probability * 100), 0);
-    const roll = crypto.randomInt(0, Math.max(1, totalWeight));
-    let cumulative = 0;
-    let selectedIndex = 0;
-    for (let i = 0; i < config.rewards.length; i++) {
-      cumulative += Math.round(config.rewards[i].probability * 100);
-      if (roll < cumulative) {
-        selectedIndex = i;
-        break;
+    inFlightSpins.add(session.sessionId);
+    try {
+      const now = Date.now();
+      const totalWeight = config.rewards.reduce((sum, r) => sum + Math.round(r.probability * 100), 0);
+      const roll = crypto.randomInt(0, Math.max(1, totalWeight));
+      let cumulative = 0;
+      let selectedIndex = 0;
+      for (let i = 0; i < config.rewards.length; i++) {
+        cumulative += Math.round(config.rewards[i].probability * 100);
+        if (roll < cumulative) {
+          selectedIndex = i;
+          break;
+        }
       }
-    }
 
-    const winner = config.rewards[selectedIndex];
-    if (!winner || winner.discountPercent <= 0) {
-      res.json({
-        won: false,
-        segmentIndex: selectedIndex,
-        reward: {
+      const winner = config.rewards[selectedIndex];
+      if (!winner || winner.discountPercent <= 0) {
+        const noPrizeReward = {
           id: winner?.id || 'none',
           label: winner?.label || 'No Prize',
           discountPercent: 0,
           minOrderAmount: 0,
-        },
-        message: 'Better luck next time. Explore our pure Kashmir collection.',
-      });
-      return;
-    }
+        };
+        const msg = 'Thank you for spinning with Divine Organics. Explore our pure Kashmir collection.';
+        session.hasSpun = true;
+        session.spunAt = now;
+        session.segmentIndex = selectedIndex;
+        session.won = false;
+        session.reward = noPrizeReward;
+        session.message = msg;
+        guestSessions.set(session.sessionId, session);
+        schedulePersistSpinStore();
 
-    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-    const code = `DIVINE-${winner.discountPercent}P-${suffix}`;
-    const expiresAt = now + config.validityDays * 24 * 60 * 60 * 1000;
-    const signature = signCouponPayload(code, winner.discountPercent, expiresAt);
+        res.json({
+          won: false,
+          segmentIndex: selectedIndex,
+          reward: noPrizeReward,
+          message: msg,
+        });
+        return;
+      }
 
-    const record: IssuedCouponRecord = {
-      code,
-      discountPercent: winner.discountPercent,
-      minOrderAmount: winner.minOrderAmount,
-      expiresAt,
-      redeemed: false,
-      label: winner.label,
-      signature,
-    };
-    issuedCoupons.set(code, record);
+      let code = '';
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+        const candidate = `DIVINE-${winner.discountPercent}P-${suffix}`;
+        if (!issuedCoupons.has(candidate)) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) {
+        code = `DIVINE-${winner.discountPercent}P-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      }
 
-    res.json({
-      won: true,
-      segmentIndex: selectedIndex,
-      reward: {
+      const couponId = `cpn_${crypto.randomBytes(8).toString('hex')}`;
+      const expiresAt = now + config.validityDays * 24 * 60 * 60 * 1000;
+      const signature = signCouponPayload(
+        couponId,
+        code,
+        session.sessionId,
+        winner.discountPercent,
+        expiresAt
+      );
+
+      const couponRecord: IssuedCouponRecord = {
+        couponId,
+        code,
+        sessionId: session.sessionId,
+        discountPercent: winner.discountPercent,
+        minOrderAmount: winner.minOrderAmount,
+        createdAt: now,
+        expiresAt,
+        singleUse: true,
+        redeemed: false,
+        label: winner.label,
+        signature,
+      };
+      issuedCoupons.set(code, couponRecord);
+
+      const wonReward = {
         id: winner.id,
         label: winner.label,
         discountPercent: winner.discountPercent,
         minOrderAmount: winner.minOrderAmount,
-      },
-      coupon: {
-        code,
-        discountPercent: winner.discountPercent,
-        minOrderAmount: winner.minOrderAmount,
-        expiresAt: new Date(expiresAt).toISOString(),
-        signature,
-      },
-    });
+      };
+      const congratsMsg = "Congratulations! You've unlocked a special reward from Divine Organics.";
+
+      session.hasSpun = true;
+      session.spunAt = now;
+      session.segmentIndex = selectedIndex;
+      session.won = true;
+      session.reward = wonReward;
+      session.couponCode = code;
+      session.message = congratsMsg;
+      guestSessions.set(session.sessionId, session);
+      schedulePersistSpinStore();
+
+      res.json({
+        won: true,
+        segmentIndex: selectedIndex,
+        reward: wonReward,
+        coupon: formatCouponSummary(couponRecord),
+        message: congratsMsg,
+      });
+    } finally {
+      inFlightSpins.delete(session.sessionId);
+    }
   });
 
-  // Server-side coupon validation
+  // Server-side coupon validation (never trusts browser discount values)
   app.post('/api/coupons/validate', (req, res) => {
-    const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+    const rawCode = typeof req.body?.code === 'string' ? req.body.code : '';
     const subtotal = Number(req.body?.subtotal) || 0;
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
 
-    if (!rawCode || !/^[A-Z0-9-]{4,40}$/.test(rawCode)) {
-      res.status(400).json({ valid: false, error: 'Enter a valid coupon code.' });
-      return;
-    }
+    const check = validateCouponServerSide({
+      rawCode,
+      subtotal,
+      sessionId,
+      sessionToken,
+    });
 
-    const record = issuedCoupons.get(rawCode);
-    if (!record) {
-      res.status(404).json({ valid: false, error: 'Coupon code not found or expired.' });
-      return;
-    }
-
-    const expectedSig = signCouponPayload(record.code, record.discountPercent, record.expiresAt);
-    if (record.signature !== expectedSig) {
-      res.status(400).json({ valid: false, error: 'Coupon integrity verification failed.' });
-      return;
-    }
-
-    if (record.redeemed) {
-      res.status(400).json({ valid: false, error: 'This coupon has already been redeemed.' });
-      return;
-    }
-
-    if (Date.now() > record.expiresAt) {
-      res.status(400).json({ valid: false, error: 'This coupon has expired.' });
-      return;
-    }
-
-    if (subtotal > 0 && record.minOrderAmount > 0 && subtotal < record.minOrderAmount) {
-      res.status(400).json({
+    if (!check.valid) {
+      res.status(check.statusCode).json({
         valid: false,
-        error: `Minimum order of ₹${record.minOrderAmount} required to apply this coupon.`,
+        error: check.error,
+        errorCode: check.errorCode,
       });
       return;
     }
 
-    const discountAmount = subtotal > 0 ? Math.round((subtotal * record.discountPercent) / 100) : 0;
     res.json({
       valid: true,
-      code: record.code,
-      discountPercent: record.discountPercent,
-      minOrderAmount: record.minOrderAmount,
-      discountAmount,
-      expiresAt: new Date(record.expiresAt).toISOString(),
+      couponId: check.record.couponId,
+      code: check.record.code,
+      label: check.record.label,
+      discountPercent: check.record.discountPercent,
+      minOrderAmount: check.record.minOrderAmount,
+      discountAmount: check.discountAmount,
+      singleUse: check.record.singleUse,
+      expiresAt: new Date(check.record.expiresAt).toISOString(),
     });
   });
 
-  // Mark coupon redeemed after verified checkout submission
+  // Session-authenticated coupon redemption endpoint
   app.post('/api/coupons/redeem', (req, res) => {
     const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
-    const record = issuedCoupons.get(rawCode);
-    if (!record) {
-      res.status(404).json({ redeemed: false });
+    const { sessionId, sessionToken } = extractGuestCredentials(req);
+    const check = validateCouponServerSide({
+      rawCode,
+      subtotal: 0,
+      sessionId,
+      sessionToken,
+    });
+    if (!check.valid) {
+      res.status(check.statusCode).json({ redeemed: false, error: check.error });
       return;
     }
-    record.redeemed = true;
-    issuedCoupons.set(rawCode, record);
-    res.json({ redeemed: true, code: rawCode });
+    check.record.redeemed = true;
+    check.record.redeemedAt = Date.now();
+    issuedCoupons.set(check.record.code, check.record);
+    schedulePersistSpinStore();
+    res.json({ redeemed: true, code: check.record.code });
   });
 
   // SEO robots.txt & sitemap.xml

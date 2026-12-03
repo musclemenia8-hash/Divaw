@@ -58,21 +58,21 @@ export function buildWhatsAppOrderMessage(payload: WhatsAppOrderPayload): string
   lines.push('');
   if (payload.hasPendingPricing && payload.subtotal === 0) {
     if (isCod) {
-      lines.push(`COD Delivery Charge: ${formatINR(codFee)}`);
+      lines.push(`Delivery Fee (COD): ${formatINR(codFee)}`);
     }
     lines.push('*Estimated Total:* Product price to be confirmed by Divine Organics');
   } else {
-    lines.push(`Subtotal: ${formatINR(payload.subtotal)}`);
+    lines.push(`Product Subtotal: ${formatINR(payload.subtotal)}`);
     if (payload.couponCode && payload.discountAmount && payload.discountAmount > 0) {
-      lines.push(`Coupon (${payload.couponCode}): -${formatINR(payload.discountAmount)}`);
+      lines.push(`Coupon Discount (${payload.couponCode}): -${formatINR(payload.discountAmount)}`);
     }
     lines.push(
       isCod
-        ? `COD Delivery Charge: ${formatINR(codFee)}`
-        : 'Delivery Charge: Standard (Prepaid)'
+        ? `Delivery Fee (COD): ${formatINR(codFee)}`
+        : 'Delivery Fee: ₹0 (Online / Prepaid)'
     );
     lines.push(
-      `*Total Payable:* ${formatINR(payload.total)}${
+      `*Final Payable Amount:* ${formatINR(payload.total)}${
         payload.hasPendingPricing ? ' (+ unpriced items to be confirmed)' : ''
       }`
     );

@@ -183,14 +183,16 @@ export const DEFAULT_MEDIA_SETTINGS: MediaSettings = {
 export const DEFAULT_SPIN_WIN_SETTINGS: SpinWinSettings = {
   enabled: true,
   validityDays: 7,
-  heading: 'Spin & Win a Quiet Privilege',
+  heading: 'Spin & Win — Divine Organics Privilege',
   subheading:
-    'Try the Divine Organics wheel for a verified courtesy discount towards your next order. Rewards are generated securely on our server.',
+    'Unlock an exclusive one-time courtesy discount on our pure Kashmiri dry fruits, saffron, honey, and botanical essentials.',
   rewards: [
-    { id: 'r1', label: '2% Off', discountPercent: 2, probability: 35, minOrderAmount: 500 },
-    { id: 'r2', label: 'No Prize', discountPercent: 0, probability: 30, minOrderAmount: 0 },
-    { id: 'r3', label: '3% Off', discountPercent: 3, probability: 20, minOrderAmount: 750 },
-    { id: 'r4', label: 'No Prize', discountPercent: 0, probability: 15, minOrderAmount: 0 },
+    { id: 'r1', label: '2% OFF', discountPercent: 2, probability: 30, minOrderAmount: 499 },
+    { id: 'r2', label: '5% OFF', discountPercent: 5, probability: 16, minOrderAmount: 999 },
+    { id: 'r3', label: '3% OFF', discountPercent: 3, probability: 25, minOrderAmount: 599 },
+    { id: 'r4', label: '8% OFF', discountPercent: 8, probability: 7, minOrderAmount: 1499 },
+    { id: 'r5', label: '4% OFF', discountPercent: 4, probability: 18, minOrderAmount: 799 },
+    { id: 'r6', label: '10% OFF', discountPercent: 10, probability: 4, minOrderAmount: 1999 },
   ],
 };
 

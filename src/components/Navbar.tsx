@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Heart, Menu, Search, ShoppingBag, X } from 'lucide-react';
+import { Heart, Menu, Search, ShoppingBag, Sparkles, X } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { BrandLogo } from './BrandLogo';
 
@@ -17,7 +17,6 @@ const DRAWER_LINKS = [
   { label: 'Privacy Policy', to: '/policies/privacy-policy' },
   { label: 'Returns & Refunds', to: '/policies/returns-refunds' },
   { label: 'Terms & Conditions', to: '/terms-and-conditions' },
-  { label: 'Spin & Win', to: '/spin-and-win' },
 ];
 
 export const Navbar: React.FC = () => {
@@ -141,9 +140,32 @@ export const Navbar: React.FC = () => {
               </button>
             </div>
 
-            <nav className="flex-1 overflow-y-auto px-4 py-5 space-y-0.5">
+            <nav className="flex-1 overflow-y-auto px-4 py-4 space-y-0.5">
+              {/* Featured Luxury Spin & Win Entry inside Three-Line Menu */}
+              <Link
+                to="/spin-and-win"
+                onClick={() => setMenuOpen(false)}
+                className="mb-3 flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-[#263D2B] text-[#F5E3D8] border border-[#D4AF6A]/65 hover:bg-[#1D3021] transition-colors shadow-sm"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-8 h-8 rounded-full bg-[#A66A3F] border border-[#E8C987]/70 flex items-center justify-center shrink-0">
+                    <Sparkles className="w-4 h-4 text-[#F5E3D8]" />
+                  </span>
+                  <div className="min-w-0">
+                    <span className="block font-serif text-sm font-semibold text-[#F5E3D8] leading-tight">
+                      Spin &amp; Win
+                    </span>
+                    <span className="block text-[11px] text-[#E8C987] leading-tight mt-0.5">
+                      Unlock Guest Privilege Coupon
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[11px] font-semibold text-[#E8C987] uppercase tracking-wider shrink-0">
+                  Open
+                </span>
+              </Link>
+
               {DRAWER_LINKS.map((item) => {
-                const isSpin = item.to === '/spin-and-win';
                 const isMyOrders = item.to === '/my-orders';
                 return (
                   <Link
@@ -151,15 +173,12 @@ export const Navbar: React.FC = () => {
                     to={item.to}
                     onClick={() => setMenuOpen(false)}
                     className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-sm transition-colors ${
-                      isSpin || isMyOrders
+                      isMyOrders
                         ? 'text-[#263D2B] font-semibold hover:bg-[#ECD4C5]'
                         : 'text-[#263D2B] hover:bg-[#ECD4C5]'
                     }`}
                   >
                     <span>{item.label}</span>
-                    {isSpin && (
-                      <span className="text-xs text-[#A66A3F] font-medium">Courtesy Wheel</span>
-                    )}
                     {isMyOrders && (
                       <span className="text-xs text-[#A66A3F] font-medium">History</span>
                     )}

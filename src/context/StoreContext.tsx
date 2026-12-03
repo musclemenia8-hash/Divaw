@@ -37,11 +37,16 @@ import {
   StorefrontSettings,
 } from '../types';
 
+import { saveActiveCouponCode } from '../lib/guestSpinSession';
+
 export interface AppliedCoupon {
+  couponId?: string;
   code: string;
+  label?: string;
   discountPercent: number;
   minOrderAmount: number;
   expiresAt?: string;
+  verifiedDiscountAmount?: number;
 }
 
 interface ToastMessage {
@@ -152,8 +157,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [wishlistIds, setWishlistIds] = useState<string[]>(() =>
     readLocalJson<string[]>(WISHLIST_STORAGE_KEY, [])
   );
-  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCoupon | null>(null);
+  const [appliedCoupon, setAppliedCouponState] = useState<AppliedCoupon | null>(null);
   const [buyNowItem, setBuyNowItem] = useState<CartItem | null>(null);
+
+  const setAppliedCoupon = useCallback((coupon: AppliedCoupon | null) => {
+    setAppliedCouponState(coupon);
+    saveActiveCouponCode(coupon ? coupon.code : null);
+  }, []);
 
   const [cartOpen, setCartOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -437,7 +447,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const clearCart = useCallback(() => {
     setCart([]);
     setAppliedCoupon(null);
-  }, []);
+  }, [setAppliedCoupon]);
 
   const isWishlisted = useCallback(
     (productId: string) => wishlistIds.includes(productId),
